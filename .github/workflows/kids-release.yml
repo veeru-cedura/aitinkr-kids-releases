@@ -24,7 +24,7 @@ on:
         description: "macOS machine (pick another if GitHub has none free)"
         type: choice
         default: macos-15-intel
-        options: [macos-15-intel, macos-latest, macos-14]
+        options: [macos-15-intel, macos-latest, macos-15]
 
 permissions:
   contents: read
@@ -243,7 +243,7 @@ jobs:
           releaseId: ${{ needs.release.outputs.id }}
           args: ${{ matrix.args }} ${{ env.SIGN_ARGS }}
           # latest.json: what installed apps read from the newest published release.
-          includeUpdaterJson: true
+          uploadUpdaterJson: true
           retryAttempts: 1
 
       - name: Remove built-in config from the runner
