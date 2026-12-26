@@ -20,6 +20,11 @@ on:
         description: "Run the UI tests and the Kids Rust tests before building"
         type: boolean
         default: true
+      mac_runner:
+        description: "macOS machine (pick another if GitHub has none free)"
+        type: choice
+        default: macos-15-intel
+        options: [macos-15-intel, macos-latest, macos-14]
 
 permissions:
   contents: read
@@ -105,13 +110,13 @@ jobs:
             rust-targets: x86_64-pc-windows-msvc
             pdfium: windows-x86_64
             arduino: windows-x86_64
-            args: --bundles nsis --config src-tauri/tauri.arduino.conf.json --config src-tauri/tauri.pdfium.windows.conf.json --config src-tauri/tauri.kids.conf.json
+            args: --bundles nsis --config src-tauri/tauri.arduino.conf.json --config src-tauri/tauri.pdfium.windows.conf.json --config src-tauri/tauri.kids.conf.json --config src-tauri/tauri.kids-updater.conf.json
           - name: macOS universal .dmg
-            runner: macos-15-intel
+            runner: ${{ inputs.mac_runner }}
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
             pdfium: macos-universal
             arduino: macos-universal
-            args: --target universal-apple-darwin --bundles dmg --config src-tauri/tauri.arduino.conf.json --config src-tauri/tauri.pdfium.macos.conf.json --config src-tauri/tauri.kids.conf.json
+            args: --target universal-apple-darwin --bundles app,dmg --config src-tauri/tauri.arduino.conf.json --config src-tauri/tauri.pdfium.macos.conf.json --config src-tauri/tauri.kids.conf.json --config src-tauri/tauri.kids-updater.conf.json
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     env:
@@ -230,10 +235,15 @@ jobs:
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Signs the update files the app checks before installing (ADR-0063); not code signing.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: app
           releaseId: ${{ needs.release.outputs.id }}
           args: ${{ matrix.args }} ${{ env.SIGN_ARGS }}
+          # latest.json: what installed apps read from the newest published release.
+          includeUpdaterJson: true
           retryAttempts: 1
 
       - name: Remove built-in config from the runner
