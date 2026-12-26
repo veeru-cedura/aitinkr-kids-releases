@@ -1,0 +1,242 @@
+# Builds AITINKR Kids for Windows and macOS and attaches the installers to a draft release in this
+# public repo. The source is private: it is checked out at build time with a read-only deploy key
+# (secret AITINKR_SOURCE_DEPLOY_KEY) and never committed here. Only installers and logs are public.
+#
+# Run: Actions → Kids release → Run workflow (source ref: a branch or tag of the private repo).
+# Nothing runs on pull requests or pushes, so outside contributions can't reach the secrets.
+#
+# Actions are pinned to commit SHAs (tag in the comment), the same as the private repo's workflows.
+
+name: Kids release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Branch or tag of the private AITINKR repo to build"
+        type: string
+        default: main
+      run_tests:
+        description: "Run the UI tests and the Kids Rust tests before building"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kids-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  SOURCE_REPO: veeru-cedura/ai_for_kids
+
+jobs:
+  release:
+    name: Create draft release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      id: ${{ steps.draft.outputs.id }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out the private source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.AITINKR_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+
+      - name: Read the Kids version
+        id: version
+        shell: bash
+        run: |
+          v=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Building AITINKR Kids $v from ${{ inputs.source_ref }}"
+
+      - name: Create or reuse the draft release
+        id: draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: kids-v${{ steps.version.outputs.version }}
+        run: |
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$TAG\") | \"\(.id) \(.draft)\"" | head -n1)
+          if [ -n "$existing" ]; then
+            id=${existing% *}; draft=${existing#* }
+            if [ "$draft" != "true" ]; then
+              echo "::error::Release $TAG is already published. Raise the version for a new release."
+              exit 1
+            fi
+          else
+            id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+              -f name="AITINKR Kids ${{ steps.version.outputs.version }}" -F draft=true \
+              -f body="$(cat <<'NOTES'
+          AITINKR Kids, the children's app: lessons, the AI tutor, and the Cubrix, Arduino blocks, Python blocks and Machine learning playgrounds.
+
+          - **Windows** (10/11, 64-bit): download and run `AITINKR Kids_…_x64-setup.exe`.
+          - **macOS** (Apple silicon and Intel): download `AITINKR Kids_…_universal.dmg`, open it and drag AITINKR Kids to Applications.
+
+          Arduino blocks uploads to Uno, Nano and ESP32 boards with the built-in arduino-cli (GPL-3.0, source: https://github.com/arduino/arduino-cli).
+          The first upload for a board family downloads its tools from Arduino.
+          NOTES
+          )" --jq .id)
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: release
+    permissions:
+      contents: write # upload installers to the draft release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows .exe
+            runner: windows-latest
+            rust-targets: x86_64-pc-windows-msvc
+            pdfium: windows-x86_64
+            arduino: windows-x86_64
+            args: --bundles nsis --config src-tauri/tauri.arduino.conf.json --config src-tauri/tauri.pdfium.windows.conf.json --config src-tauri/tauri.kids.conf.json
+          - name: macOS universal .dmg
+            runner: macos-latest
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            pdfium: macos-universal
+            arduino: macos-universal
+            args: --target universal-apple-darwin --bundles dmg --config src-tauri/tauri.arduino.conf.json --config src-tauri/tauri.pdfium.macos.conf.json --config src-tauri/tauri.kids.conf.json
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"     # Windows: prebuilt NASM objects for aws-lc-sys
+      MACOSX_DEPLOYMENT_TARGET: "11.0"  # whisper.cpp needs macOS 10.15+
+    steps:
+      - name: Check out the private source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.AITINKR_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.96.0
+          targets: ${{ matrix.rust-targets }}
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: app/src-tauri -> target
+          key: kids-${{ matrix.runner }}
+
+      - name: Install npm packages
+        working-directory: app
+        run: npm ci
+
+      - name: UI tests and Kids Rust tests
+        if: inputs.run_tests
+        working-directory: app
+        shell: bash
+        run: |
+          npm run typecheck
+          npm test
+          cd src-tauri && cargo test --locked --features kids --lib
+
+      - name: Get PDFium and arduino-cli (pinned, SHA-256 checked)
+        working-directory: app
+        shell: bash
+        run: |
+          bash scripts/fetch-pdfium.sh ${{ matrix.pdfium }}
+          bash scripts/fetch-arduino-cli.sh ${{ matrix.arduino }}
+
+      # The real config is never in a repo: it comes from this repo's secret, if set.
+      - name: Write app config from secrets
+        working-directory: app
+        shell: bash
+        env:
+          APP_CONFIG_JSON: ${{ secrets.APP_CONFIG_JSON }}
+        run: |
+          node - <<'NODE'
+          const fs = require("fs");
+          const text = process.env.APP_CONFIG_JSON;
+          if (!text || !text.trim()) { console.log("::warning::APP_CONFIG_JSON isn't set; the app uses its defaults."); process.exit(0); }
+          let json;
+          try { json = JSON.parse(text); } catch (e) { console.log(`::error::APP_CONFIG_JSON isn't valid JSON (${e.message}).`); process.exit(1); }
+          delete json.dev;
+          fs.writeFileSync("config/app_config.json", JSON.stringify(json, null, 2));
+          console.log("config/app_config.json written (contents not shown).");
+          NODE
+
+      - name: Use Apple signing secrets if present
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
+              { echo "$v<<__EOF__"; echo "${!v}"; echo "__EOF__"; } >> "$GITHUB_ENV"
+            done
+            if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+              for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do echo "$v=${!v}" >> "$GITHUB_ENV"; done
+            fi
+            echo "macOS code signing: on"
+          else
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "::warning::Apple signing secrets aren't set; the .dmg is signed ad-hoc only."
+          fi
+
+      - name: Use the Windows signing certificate if present
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: app
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if (-not $env:WINDOWS_CERTIFICATE) { Write-Output "::warning::WINDOWS_CERTIFICATE isn't set; the .exe is unsigned."; exit 0 }
+          $pfx = Join-Path $env:RUNNER_TEMP "sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $pw = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pw
+          Remove-Item $pfx
+          $conf = @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = "sha256"; timestampUrl = "http://timestamp.digicert.com" } } } | ConvertTo-Json -Depth 5
+          Set-Content -Path src-tauri/tauri.sign.windows.conf.json -Value $conf
+          "SIGN_ARGS=--config src-tauri/tauri.sign.windows.conf.json" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build and upload to the draft release
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          releaseId: ${{ needs.release.outputs.id }}
+          args: ${{ matrix.args }} ${{ env.SIGN_ARGS }}
+          retryAttempts: 1
+
+      - name: Remove built-in config from the runner
+        if: always()
+        shell: bash
+        run: rm -f app/config/app_config.json app/src-tauri/tauri.sign.windows.conf.json
